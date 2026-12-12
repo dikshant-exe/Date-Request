@@ -1,43 +1,81 @@
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.status(200).end();
-  if (req.method !== 'POST') return res.status(405).end();
+  if (req.method !== 'POST') {
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    return res.status(405).json({ error: 'Method not allowed.' });
+  }
 
   const BIN_ID = process.env.JSONBIN_ID;
   const API_KEY = process.env.JSONBIN_KEY;
 
-  const { answer, date, time, food, activity } = req.body;
+  if (!BIN_ID || !API_KEY) {
+    return res.status(503).json({ error: 'Response storage is not configured.' });
+  }
 
-  // 1. fetch existing
-  const getRes = await fetch(`https://api.jsonbin.io/v3/b/${BIN_ID}/latest`, {
-    headers: { 'X-Master-Key': API_KEY }
-  });
-  const getData = await getRes.json();
-  const existing = getData.record?.responses || [];
+  try {
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+    const { answer, date, time, food, activity } = body;
 
-  // 2. append new
-  const newEntry = {
-    id: Date.now(),
-    receivedAt: new Date().toLocaleString('en-US', { timeZone: 'Asia/Kathmandu' }),
-    answer,
-    date: date || null,
-    time: time || null,
-    food: food || null,
-    activity: activity || null,
-  };
-  existing.push(newEntry);
+    if (!['yes', 'no'].includes(answer)) {
+      return res.status(400).json({ error: 'Answer must be yes or no.' });
+    }
 
-  // 3. save back
-  await fetch(`https://api.jsonbin.io/v3/b/${BIN_ID}`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Master-Key': API_KEY
-    },
-    body: JSON.stringify({ responses: existing })
-  });
+    const optionalText = (value, field, maxLength = 120) => {
+      if (value === undefined || value === null || value === '') return null;
+      if (typeof value !== 'string' || value.length > maxLength) {
+        throw new Error(`Invalid ${field} value.`);
+      }
+      return value.trim();
+    };
 
-  return res.status(200).json({ ok: true });
+    const newEntry = {
+      id: Date.now(),
+      receivedAt: new Date().toLocaleString('en-US', { timeZone: 'Asia/Kathmandu' }),
+      answer,
+      date: optionalText(date, 'date', 32),
+      time: optionalText(time, 'time', 32),
+      food: optionalText(food, 'food'),
+      activity: optionalText(activity, 'activity'),
+    };
+
+    const binUrl = `https://api.jsonbin.io/v3/b/${encodeURIComponent(BIN_ID)}`;
+    const getRes = await fetch(`${binUrl}/latest`, {
+      headers: { 'X-Master-Key': API_KEY },
+    });
+
+    if (!getRes.ok) {
+      return res.status(502).json({ error: 'Could not load response storage.' });
+    }
+
+    const getData = await getRes.json();
+    const stored = getData.record?.responses;
+    const existing = Array.isArray(stored) ? stored : [];
+    existing.push(newEntry);
+
+    const saveRes = await fetch(binUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Master-Key': API_KEY,
+      },
+      body: JSON.stringify({ responses: existing }),
+    });
+
+    if (!saveRes.ok) {
+      return res.status(502).json({ error: 'Could not save the response.' });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({ ok: true });
+  } catch (error) {
+    const message = error instanceof SyntaxError
+      ? 'Request body must be valid JSON.'
+      : error.message === 'Invalid date value.' ||
+        error.message === 'Invalid time value.' ||
+        error.message === 'Invalid food value.' ||
+        error.message === 'Invalid activity value.'
+        ? error.message
+        : 'Could not process the response.';
+
+    return res.status(400).json({ error: message });
+  }
 }
